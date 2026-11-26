@@ -123,9 +123,29 @@ Sources: [safe outputs](https://github.github.com/gh-aw/reference/safe-outputs/)
   `dispatch_workflow`, `dispatch_repository`, and custom outputs "cannot establish
   successful prerequisites," and there is no rollback
   ([safe outputs](https://github.github.com/gh-aw/reference/safe-outputs/#output-dependencies)).
-- `safe-outputs.authorization` can require an external authority's permission before
-  outputs execute. Details live on a separate governance page I did not read:
-  **unverified** beyond the one-line description.
+- `safe-outputs.authorization` is an opt-in, fail-closed client gate: eligible safe outputs
+  do not start until an external authority grants permission. Config is an `endpoint` and
+  `audience`, set globally, per native output, or per `scripts`/`actions`/`jobs`; it can be
+  centralised in an imported shared workflow, enabled repo-wide with
+  `{"safe_output_authorization": true}` in `.github/workflows/aw.json`, and defaulted via
+  `gh aw env` (`default_safe_output_authorization_url` / `_audience`). Denied, unavailable,
+  malformed, expired, or mismatched decisions block the invocation, and clearing the
+  values blocks outputs rather than disabling the gate. Staged mode skips it. It uses OIDC.
+  The authority must implement durable claims and replay reconciliation, and the docs say
+  no production authority is included. It is not an org-wide enforcement or credential-custody
+  boundary; target-side controls remain necessary
+  ([governance](https://github.github.com/gh-aw/reference/governance/#safe-output-authorization)).
+  Implication: a Creation-loop authorization policy could be enforced by an authority service
+  that the factory would have to build or buy. Whether one exists off the shelf is unknown.
+- Governance defaults: `GH_AW_POLICY_ALLOW_CREATE_PULL_REQUEST=false` blocks
+  `create-pull-request` at repo, org, or enterprise scope. `GH_AW_DEFAULT_*` values
+  (`max_ai_credits`, `max_daily_ai_credits`, `max_turns`, `timeout_minutes`,
+  `agent_job_timeout_minutes`, models) cascade frontmatter > repo > org > enterprise >
+  compiler fallback; `max_turns` and the detection model are compile-time only. The page
+  also suggests rulesets requiring checks from agentic reviewer workflows, with
+  `submit-pull-request-review.allowed-events` limited to `COMMENT`/`REQUEST_CHANGES` unless
+  the token may approve
+  ([governance](https://github.github.com/gh-aw/reference/governance/)).
 
 ### 1.4 Authentication and identity
 
@@ -169,11 +189,27 @@ Sources: [GITHUB_TOKEN](https://docs.github.com/en/actions/concepts/security/git
   ([GITHUB_TOKEN](https://docs.github.com/en/actions/concepts/security/github_token)).
   So dispatch chaining is the one documented path where automation can start more
   automation with no human in between.
-- `request-continuation` can record remaining work and start one queue successor,
-  approval-gated successor, or dispatched workflow (max 1)
-  ([safe outputs table](https://github.github.com/gh-aw/reference/safe-outputs/#system-types-auto-enabled)).
-  I did not read its detailed page. Depth limits and approval semantics: **unverified**.
-- I found no documented global recursion-depth limit in the pages read. **Unverified**.
+- `request-continuation` ([section](https://github.github.com/gh-aw/reference/safe-outputs/#continuation-requests-request-continuation)):
+  - Without `route` it is diagnostic only: it records remaining work in logs and step
+    summaries, and does not dispatch, resume a session, or prove completion. It is separate
+    from Copilot `engine.max-continuations`.
+  - With `route` it turns one accepted request into one new task. Routes: `workqueue` and
+    `issue` (work-queue workers only) and `dispatch` (ordinary workflows; dispatches a
+    different same-repo workflow on the default branch with input `gh_aw_continuation`).
+    The `issue` route opens an approval issue and schedules the successor only when a user
+    with write, maintain, or admin permission closes it as **completed**; a bot close or
+    "not planned" does not approve.
+  - Destination and hop budget come from compiled config, not the agent. `max-depth`
+    (1-16, default 1) applies to `workqueue` and `dispatch`; each hop spends one unit; no
+    budget left means the request is recorded but nothing starts. Issue-gated successors
+    get no automatic budget, so every hop needs its own approval. Staged runs only preview;
+    threat-detection warnings or a denied global `safe-outputs.authorization` block the
+    handoff. The receiver must treat `message` as untrusted context.
+  - Permissions: `actions: write` or `issues: write` on the safe-outputs job only.
+  So there is a documented, bounded recursion depth for this one mechanism. A global
+  recursion limit across `dispatch-workflow`, `call-workflow`, or token-driven event
+  chains was not found in the pages read. **Unverified.**
+  Work-queue configuration (`tools.work-queue`, `aw.json`) was not read.
 
 ### 1.6 Deduplication, concurrency, budgets
 
@@ -199,9 +235,12 @@ Sources: [concurrency](https://github.github.com/gh-aw/reference/concurrency/),
 - `safe-outputs.concurrency-group` serialises the safe-output job.
 - Budget: `max-ai-credits` caps inference for a single run. Default 1,000 AIC per run.
   1 AIC = $0.01. Estimates are best-effort. A daily AI Credits guardrail also exists and
-  blocks agent startup when hit; I saw it referenced only in the steering section and
-  did not read its page ([safe outputs](https://github.github.com/gh-aw/reference/safe-outputs/#steering-issues-steer)).
-  Per-episode and per-issue budgets: **unverified**.
+  blocks agent startup when hit. It is configured as `GH_AW_DEFAULT_MAX_DAILY_AI_CREDITS`
+  (`default_max_daily_ai_credits` via `gh aw env`) and cascades repo, org, enterprise
+  ([governance](https://github.github.com/gh-aw/reference/governance/)). A search-result
+  snippet of the frontmatter page says that over the threshold the activation job warns,
+  creates an issue, and skips the agent job; I did not read that page directly, so treat
+  that detail as secondary. Per-episode and per-issue budgets: **unverified**.
 - `gh aw logs` and `gh aw audit` report duration, tokens, and AIC per run.
 
 ### 1.7 Human notification and approval hooks
@@ -214,10 +253,16 @@ Sources: [concurrency](https://github.github.com/gh-aw/reference/concurrency/),
 - `add-comment`, `create-issue`, `add-reviewer`, `assign-to-user`, and
   `create-pull-request` (`reviewers`, `team-reviewers`) can notify people. Failed
   safe-output runs report via failure issues.
-- `manual-approval:` is referenced as enforcing environment protection, unlike the
-  `environment` input
-  ([triggers](https://github.github.com/gh-aw/reference/triggers/#dispatch-triggers-workflow_dispatch)).
-  Its page was not read. **Unverified** beyond that sentence.
+- `on.manual-approval: <environment>` sets the environment on the activation job, so
+  GitHub environment protection (required reviewers, wait timers) gates the run. It takes
+  precedence over top-level `environment:`. Naming an environment without protection rules
+  requires no review. The gate does not cover pre-activation steps or custom jobs, and
+  does not bind a later checkout to the PR SHA the reviewer inspected; revision-specific
+  approval needs recording and verifying the approved SHA
+  ([triggers](https://github.github.com/gh-aw/reference/triggers/#manual-approval-gates-manual-approval)).
+  Whether environment reviewers can include the requester (self-review) is configured in
+  the environment itself; the gh-aw page defers to GitHub's environment docs, which I did
+  not read.
 - gh-aw cannot notify humans through channels outside GitHub except via custom safe-output
   jobs or connectors. Not verified in detail.
 
@@ -231,6 +276,17 @@ Sources: [concurrency](https://github.github.com/gh-aw/reference/concurrency/),
   I did not find a statement of a formal GA or SLA status on the pages read. **Unverified**.
   The compiled `.lock.yml` is generated, so gh-aw version changes can alter behaviour on
   recompile.
+- Release evidence (`gh release list -R github/gh-aw`, observed 2026-11-26): v1.4.0
+  (2026-11-23), v1.3.1 (11-18), v1.3.0 (11-16), and v1.2.3 (11-13) are all flagged
+  pre-release; v1.2.2 (2026-11-10) is the one marked Latest. The repository is not archived
+  and was pushed to the same day. The v1.4.0 notes state it "is a prerelease" with
+  breaking changes, including `issue-intent` becoming disabled by default (experimental)
+  for `add-labels`, `assign-to-agent`, `assign-to-user`, and others; `pull_request_target`
+  forks admitted only by explicit `forks` entries; protected-file merges blocked by default
+  in `merge-pull-request`; and a default model-routing change
+  ([v1.4.0 release](https://github.com/github/gh-aw/releases/tag/v1.4.0)). Implication:
+  pin and review gh-aw versions; releases are frequent and breaking. No compatibility
+  guarantee was found.
 
 ## 2. Copilot cloud agent execution
 
@@ -273,12 +329,20 @@ Source: [Use cloud agent via the API](https://docs.github.com/en/copilot/how-tos
   `queued`, `in_progress`, `completed`, `failed`, `idle`, `waiting_for_user`,
   `timed_out`, `cancelled`. It "only supports user-to-server tokens";
   server-to-server tokens such as App installation tokens are not supported.
-- The docs on the issues API do not say explicitly that installation tokens are
-  rejected; they list user tokens as the supported kind. gh-aw says installation tokens
-  are rejected. I treat the combination as "installation tokens are not a supported
-  credential for assignment." Not tested.
-- Assignment cadence limits, concurrent-task limits per repo, and rate limits for the
-  assignment API: **unverified**; not found in the pages read.
+- What is **documented** versus what needs a **live test**:
+  - Documented by GitHub: the agent tasks API supports only user-to-server tokens and
+    rejects server-to-server (installation) tokens. The issues-API page lists a user token
+    (PAT or App user-to-server) as the supported credential but does not explicitly say
+    installation tokens fail.
+  - Documented by gh-aw (not GitHub): installation tokens are rejected for `assign-to-agent`
+    and `create-agent-session`.
+  - **Not validated by execution (no live test was run):** that an App user-to-server token
+    actually assigns Copilot, and that an installation token actually fails on the issues
+    API. The user-to-server path is a documentation reading only. It also implies a human
+    authorizing the App and a token that expires and must be refreshed; the lifecycle of
+    such tokens in an unattended loop was not researched.
+  - Assignment cadence limits, per-repo concurrent-task limits, and rate limits for the
+    assignment API: **unverified**; not found in the pages read.
 
 ### 2.3 Continuing on a PR
 
@@ -304,9 +368,24 @@ Sources: [review output](https://docs.github.com/en/copilot/how-tos/copilot-on-g
   limits. Private and internal repositories only. Shared automations act as Copilot;
   personal automations act as the creating user
   ([automations](https://docs.github.com/en/copilot/concepts/agent-capabilities/agent-powered-workflows-and-operations/about-automations)).
-  This is an alternative orchestrator to gh-aw. I read only its overview.
-  Its maturity label, its failed-check trigger, and whether it is available on
-  the factory's repositories are **unverified**.
+  This is an alternative orchestrator to gh-aw. Further details from the same page and
+  [creating automations](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/cloud-agent/create-automations):
+  - Available on Pro, Pro+, Max, Business, and Enterprise plans; cloud agent must be
+    enabled. Only the issue-status trigger is labelled public preview; I found no GA or
+    preview label for automations as a whole. **Maturity unverified.**
+  - No failed-check, `workflow_run`, or label trigger appears in the pages read. This
+    means "not documented in the pages read", not "does not exist". A repair loop on
+    failed checks therefore needs gh-aw or Agent Merge, per the documentation read.
+  - Events from users without write access are ignored by default. The documented filter
+    also says: "An app-authored label, assignment, closure, comment, and review events are
+    filtered out, regardless of the app's repository permissions." This is documented for
+    automations only. It is a warning for any DSF-App-driven trigger design, but whether
+    gh-aw workflows are affected is a runtime-only unknown.
+  - Limits in AI credits: per run (minimum 30), daily, weekly, monthly. Daily/weekly/monthly
+    only block new runs; they do not stop in-flight ones.
+  - Automations are stored outside Git (not versioned or PR-reviewed), and their sessions
+    are readable by everyone with read access.
+  Whether automations are available on the factory's repositories is **unverified**.
 
 ### 2.4 Approval and merge constraints
 
@@ -488,18 +567,34 @@ These are framing for the parent map. They are not decisions.
 4. Whether Copilot pushes can be set to auto-run workflows through an API, not just the UI.
 5. Per-repo concurrent task limits and assignment rate limits.
 6. Maximum repair attempts or loop controls on Agent Merge.
-7. Behaviour of `request-continuation` and `safe-outputs.authorization` (pages not read).
+7. Whether app-authored label or assignment events trigger gh-aw workflows. The
+   app-authored-event filter is documented for Copilot automations only.
 8. Whether `unlabeled` events from `label_command` auto-removal re-trigger other workflows.
-9. gh-aw formal maturity level and compatibility guarantees across recompiles.
+9. gh-aw formal maturity level and compatibility guarantees across recompiles (releases
+   are pre-release; see 1.8).
+10. Whether any ready-made authority exists for `safe-outputs.authorization` (docs say none
+    is included), and how work-queue configuration behaves.
+11. Whether Copilot automations are available and enabled on the factory's repositories,
+    and whether any failed-check trigger exists beyond the pages read.
+12. How an App user-to-server token behaves in an unattended loop (expiry, refresh).
+
+Items 1, 3, 4, 5, 6, 7, 8, 12 are runtime-only unknowns that reading further docs is
+unlikely to settle; they need a scratch-repository test.
 
 ## Method and limits
 
 - Fetched with a read-only web tool: docs.github.com Copilot and Actions pages, and
   github.github.com/gh-aw pages cited inline. Pages were long and several were
   truncated by the tool; the sections cited were read, others were not.
-- Not read: gh-aw security architecture, governance, auth, threat-detection, `dispatch-workflow`
-  detail, `request-continuation`, `manual-approval`, enterprise configuration; GitHub's
-  agent-tasks REST page, cloud-agent settings page, firewall page, and Copilot code review
-  page.
-- No source code was read. No API call or live test was made. No repository contents were
-  sent to any external site.
+- Second pass (also 2026-11-26) read in full: the gh-aw governance page, the
+  `request-continuation` and `manual-approval` sections (from the gh-aw docs source in
+  `github/gh-aw`, same text as the published pages), the rest of the Copilot automations
+  overview, and `gh release list` for `github/gh-aw`. All anchor links in this file were
+  checked against the live pages' heading ids on that date.
+- Not read: gh-aw security architecture, threat-detection, `dispatch-workflow` detail,
+  work-queue configuration, the safe-outputs specification, frontmatter reference (daily
+  credit detail is from a search snippet), GitHub's environments docs; GitHub's agent-tasks
+  REST page, cloud-agent settings page, firewall page, and Copilot code review page.
+- Only read-only calls were made (page fetches and `gh` release/content reads). No
+  mutating API call or live platform test was made. No repository contents were sent to
+  any external site.
